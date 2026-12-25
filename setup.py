@@ -1,3 +1,17 @@
+# Copyright 2021 Debby Nirwan
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 from setuptools import setup
 
 package_name = 'mcl'
@@ -36,13 +50,12 @@ setup(
               'MCL', 'Simulation', 'Examples', 'Particle Filter'],
     classifiers=[
         'Intended Audience :: Developers',
-        'License :: OSI Approved :: Apache Software License',
         'Programming Language :: Python',
         'Topic :: Software Development',
     ],
-    description='Monte Carlo Lozalizer for epuck on Webots Simulator',
-    license='Apache License 2.0',
-    tests_require=['pytest'],
+    description='Monte Carlo Localizer for epuck on Webots Simulator',
+    license='Apache-2.0',
+    extras_require={'test': ['pytest']},
     entry_points={
         'console_scripts': [
             'random_bounce = mcl.random_bounce:main',
