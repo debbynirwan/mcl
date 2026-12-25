@@ -1,24 +1,23 @@
-"""Motion Model
-Description:
-    Odometry Motion Model
-License:
-    Copyright 2021 Debby Nirwan
-    Licensed under the Apache License, Version 2.0 (the "License");
-    you may not use this file except in compliance with the License.
-    You may obtain a copy of the License at
-       http://www.apache.org/licenses/LICENSE-2.0
-    Unless required by applicable law or agreed to in writing, software
-    distributed under the License is distributed on an "AS IS" BASIS,
-    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-    See the License for the specific language governing permissions and
-    limitations under the License.
-"""
-import numpy as np
+# Copyright 2021 Debby Nirwan
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Odometry motion model."""
 
-from geometry_msgs.msg import Pose, Point
-from math import atan2, sqrt, cos, sin
+from math import atan2, cos, sin, sqrt
+
+from geometry_msgs.msg import Point, Pose
 from mcl import util
-from scipy.stats import norm
+import numpy as np
 
 MOVED_TOO_CLOSE = 0.01
 
@@ -26,7 +25,7 @@ MOVED_TOO_CLOSE = 0.01
 def sample_odom_motion_model(prev_true_xt: Pose,
                              latest_odom: Pose,
                              prev_odom: Pose,
-                             cfg) -> float:
+                             cfg) -> Pose:
     if prev_odom == latest_odom:
         return prev_true_xt
 
@@ -64,7 +63,7 @@ def sample_odom_motion_model(prev_true_xt: Pose,
     yaw = curr_yaw + t_d1 + t_d2
 
     position = Point(x=x, y=y, z=0.0)
-    orientation = util.euler_to_quaternion(yaw, 0, 0)
+    orientation = util.euler_to_quaternion(yaw, 0.0, 0.0)
 
     return Pose(position=position, orientation=orientation)
 
@@ -78,9 +77,12 @@ def odom_motion_model(true_xt: Pose, prev_true_xt: Pose,
     alpha2 = cfg['alpha2']
     alpha3 = cfg['alpha3']
     alpha4 = cfg['alpha4']
-    p1 = norm(loc=d1 - t_d1, scale=sqrt((alpha1 * (t_d1**2)) + (alpha2 * (t_dt**2)))).pdf(d1 - t_d1)
-    p2 = norm(loc=dt - t_dt, scale=sqrt((alpha3 * (t_dt**2)) + (alpha4 * (t_d1**2)) + (alpha4 * (t_d2**2)))).pdf(dt - t_dt)
-    p3 = norm(loc=d2 - t_d2, scale=sqrt((alpha1 * (t_d2**2)) + (alpha2 * (t_dt**2)))).pdf(d2 - t_d2)
+    p1 = util.gaussian_pdf(util.angle_diff(d1, t_d1),
+                           sqrt((alpha1 * (t_d1**2)) + (alpha2 * (t_dt**2))))
+    p2 = util.gaussian_pdf(dt - t_dt,
+                           sqrt((alpha3 * (t_dt**2)) + (alpha4 * (t_d1**2 + t_d2**2))))
+    p3 = util.gaussian_pdf(util.angle_diff(d2, t_d2),
+                           sqrt((alpha1 * (t_d2**2)) + (alpha2 * (t_dt**2))))
 
     return p1 * p2 * p3
 

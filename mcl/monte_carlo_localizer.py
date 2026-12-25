@@ -1,41 +1,46 @@
-"""Monte Carlo Localizer
-Description:
-    This ros2 node tries to localize the robot in the given map.
-License:
-    Copyright 2021 Debby Nirwan
-    Licensed under the Apache License, Version 2.0 (the "License");
-    you may not use this file except in compliance with the License.
-    You may obtain a copy of the License at
-       http://www.apache.org/licenses/LICENSE-2.0
-    Unless required by applicable law or agreed to in writing, software
-    distributed under the License is distributed on an "AS IS" BASIS,
-    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-    See the License for the specific language governing permissions and
-    limitations under the License.
-"""
-import rclpy
-import yaml
-import os
-import numpy as np
+# Copyright 2021 Debby Nirwan
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Localize the robot in the given map with a particle filter."""
 
-from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile
-from geometry_msgs.msg import Quaternion, Pose, Point, PoseStamped, PoseArray
-from nav_msgs.msg import Odometry, Path, OccupancyGrid
-from sensor_msgs.msg import LaserScan
-from ament_index_python.packages import get_package_share_directory
-from mcl import motion_model, util
-from math import degrees
-from geometry_msgs.msg import TransformStamped
-from tf2_ros import StaticTransformBroadcaster
-from mcl.sensor_model import Map, LikelihoodFields, BeamModel
+from math import atan2, cos, degrees, floor, hypot, sin
+import os
 from typing import List
 
+from ament_index_python.packages import get_package_share_directory
+from geometry_msgs.msg import (Point, Pose, PoseArray, PoseStamped, Quaternion,
+                               TransformStamped)
+from mcl import motion_model, util
+from mcl.sensor_model import BeamModel, LikelihoodFields, Map
+from nav_msgs.msg import OccupancyGrid, Odometry, Path
+import numpy as np
+import rclpy
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile
+from sensor_msgs.msg import LaserScan
+from tf2_ros import StaticTransformBroadcaster
+import yaml
+
 MILLISECONDS = 0.001
-ALMOST_ZERO = 1e-15
+# Movements needed before updating the particles. Updating over and over at almost
+# the same place would treat repeated readings as independent evidence.
+MIN_TRANSLATION = 0.02  # in meter
+MIN_ROTATION = 0.05  # in radian
 
 
 class Particle:
+
     def __init__(self, pose: Pose, weight: float):
         self.pose: Pose = pose
         self.weight: float = weight
@@ -63,20 +68,19 @@ class MonteCarloLocalizer(Node):
         self._motion_model_cfg = None
         self._mcl_cfg = None
         self._last_scan: LaserScan = None
-        self._updating = False
 
         package_dir = get_package_share_directory('mcl')
         motion_model_cfg_file = 'resource/motion_model.yaml'
         with open(os.path.join(package_dir, motion_model_cfg_file)) as cfg_file:
             self._motion_model_cfg = yaml.load(cfg_file, Loader=yaml.FullLoader)
         if self._motion_model_cfg is None:
-            raise RuntimeError(f"{motion_model_cfg_file} not found")
+            raise RuntimeError(f'{motion_model_cfg_file} not found')
 
         mcl_cfg_file = 'resource/mcl.yaml'
         with open(os.path.join(package_dir, mcl_cfg_file)) as cfg_file:
             self._mcl_cfg = yaml.load(cfg_file, Loader=yaml.FullLoader)
         if self._mcl_cfg is None:
-            raise RuntimeError(f"{mcl_cfg_file} not found")
+            raise RuntimeError(f'{mcl_cfg_file} not found')
 
         self._map = Map('resource/epuck_world_map.yaml', self.get_logger())
         if self._mcl_cfg['likelihood_model']:
@@ -108,27 +112,32 @@ class MonteCarloLocalizer(Node):
         self._publish_map()
 
     def timer_callback(self):
-        if self._last_used_odom and self._last_odom:
+        if self._has_moved():
             if self._mcl_cfg['adaptive']:
                 self._update_adaptive()
             else:
                 self._update()
-            self._publish_particles()
             self._last_used_odom = self._last_odom
+        self._publish_particles()
+
+    def _has_moved(self) -> bool:
+        translation = hypot(self._last_odom.position.x - self._last_used_odom.position.x,
+                            self._last_odom.position.y - self._last_used_odom.position.y)
+        rotation = util.angle_diff(util.yaw_from_quaternion(self._last_odom.orientation),
+                                   util.yaw_from_quaternion(self._last_used_odom.orientation))
+        return translation > MIN_TRANSLATION or abs(rotation) > MIN_ROTATION
 
     def odometry_callback(self, msg: Odometry):
-        if not self._updating:
-            self._last_odom = msg.pose.pose
+        self._last_odom = msg.pose.pose
 
     def scan_callback(self, msg: LaserScan):
-        if not self._updating:
-            self._last_scan = msg
+        self._last_scan = msg
 
     def _initialize_pose(self):
         position = Point(x=0.0,
                          y=0.0,
                          z=0.0)
-        orientation = Quaternion(x=0.0, y=0.0, z=0.0, w=0.0)
+        orientation = Quaternion(x=0.0, y=0.0, z=0.0, w=1.0)
         self._current_pose = Pose(position=position,
                                   orientation=orientation)
         self._last_used_odom = self._current_pose
@@ -138,10 +147,11 @@ class MonteCarloLocalizer(Node):
         if pose is None:
             pose = self._current_pose
 
-        x_list = list(np.random.normal(loc=pose.position.x, scale=scale, size=self._mcl_cfg['num_of_particles'] - 1))
-        y_list = list(np.random.normal(loc=pose.position.y, scale=scale, size=self._mcl_cfg['num_of_particles'] - 1))
+        size = self._mcl_cfg['num_of_particles'] - 1
+        x_list = np.random.normal(loc=pose.position.x, scale=scale, size=size).tolist()
+        y_list = np.random.normal(loc=pose.position.y, scale=scale, size=size).tolist()
         current_yaw = util.yaw_from_quaternion(pose.orientation)
-        yaw_list = list(np.random.normal(loc=current_yaw, scale=0.01, size=self._mcl_cfg['num_of_particles'] - 1))
+        yaw_list = np.random.normal(loc=current_yaw, scale=0.01, size=size).tolist()
 
         initial_weight = 1.0 / float(self._mcl_cfg['num_of_particles'])
 
@@ -153,31 +163,25 @@ class MonteCarloLocalizer(Node):
 
         self._particles.append(Particle(pose, initial_weight))
 
-    def _normalize_particles(self, particles: List[Particle], log):
-        sum_of_weights = 0.0
-        for particle in particles:
-            sum_of_weights += particle.weight
-        if sum_of_weights < ALMOST_ZERO:
+    @staticmethod
+    def _normalize_particles(particles: List[Particle]):
+        sum_of_weights = sum(particle.weight for particle in particles)
+        if sum_of_weights <= 0.0:
             return [Particle(particle.pose, 1.0 / len(particles)) for particle in particles]
-        else:
-            return [Particle(particle.pose, particle.weight / sum_of_weights) for particle in particles]
+        return [Particle(particle.pose, particle.weight / sum_of_weights)
+                for particle in particles]
+
+    @staticmethod
+    def _sample_poses(particles: List[Particle], size: int) -> List[Pose]:
+        """Draw poses, with replacement, in proportion to the particle weights."""
+        cum_sums = np.cumsum([particle.weight for particle in particles])
+        indices = np.searchsorted(cum_sums, np.random.uniform(0.0, cum_sums[-1], size),
+                                  side='right')
+        return [particles[min(index, len(particles) - 1)].pose for index in indices]
 
     def _resample(self, particles: List[Particle]):
-        weights = [particle.weight for particle in particles]
-        cum_sums = np.cumsum(weights).tolist()
-        n = 0
-        new_samples = []
-
-        initial_weight = 1.0 / float(self._mcl_cfg['num_of_particles'])
-        while n < self._mcl_cfg['num_of_particles']:
-            u = np.random.uniform(1e-6, 1, 1)[0]
-            m = 0
-            while cum_sums[m] < u:
-                m += 1
-            new_samples.append(Particle(particles[m].pose, initial_weight))
-            n += 1
-
-        return new_samples
+        size = self._mcl_cfg['num_of_particles']
+        return [Particle(pose, 1.0 / size) for pose in self._sample_poses(particles, size)]
 
     @staticmethod
     def _best_particle(particles: List[Particle]):
@@ -193,11 +197,16 @@ class MonteCarloLocalizer(Node):
     def _pose_estimate(particles: List[Particle]):
         x = 0.0
         y = 0.0
-        yaw = 0.0
+        # Average yaw as unit vectors, it isn't continuous at +-pi
+        yaw_cos = 0.0
+        yaw_sin = 0.0
         for particle in particles:
             x += particle.pose.position.x * particle.weight
             y += particle.pose.position.y * particle.weight
-            yaw += util.yaw_from_quaternion(particle.pose.orientation) * particle.weight
+            yaw = util.yaw_from_quaternion(particle.pose.orientation)
+            yaw_cos += cos(yaw) * particle.weight
+            yaw_sin += sin(yaw) * particle.weight
+        yaw = atan2(yaw_sin, yaw_cos)
         position = Point(x=x, y=y, z=0.0)
         orientation = util.euler_to_quaternion(yaw=yaw, pitch=0.0, roll=0.0)
         return Pose(position=position, orientation=orientation)
@@ -211,26 +220,17 @@ class MonteCarloLocalizer(Node):
         return 1.0 / sum_weights_squared < resampling_threshold
 
     @staticmethod
-    def _generate_sample_index(particles: List[Particle]):
-        weights = [particle.weight for particle in particles]
-        cum_sums = np.cumsum(weights).tolist()
-        m = 0
-        u = np.random.uniform(1e-6, 1, 1)[0]
-        while cum_sums[m] < u:
-            m += 1
-
-        return particles[m].pose
-
-    @staticmethod
     def _compute_required_number_of_particles_kld(k, epsilon, upper_quantile):
         """
-        Compute the number of samples needed within a particle filter when k bins in the multidimensional histogram contain
-        samples. Use Wilson-Hilferty transformation to approximate the quantiles of the chi-squared distribution as proposed
-        by Fox (2003).
+        Compute the number of samples needed when k histogram bins contain samples.
 
-        :param epsilon: Maxmimum allowed distance (error) between true and estimated distribution.
-        :param upper_quantile: Upper standard normal distribution quantile for (1-delta) where delta is the probability that
-        the error on the estimated distribution will be less than epsilon.
+        Use Wilson-Hilferty transformation to approximate the quantiles of the
+        chi-squared distribution as proposed by Fox (2003).
+
+        :param epsilon: Maximum allowed distance (error) between true and estimated distribution.
+        :param upper_quantile: Upper standard normal distribution quantile for (1-delta) where
+        delta is the probability that the error on the estimated distribution will be less than
+        epsilon.
         :param k: Number of bins containing samples.
         :return: Number of required particles.
         """
@@ -249,21 +249,17 @@ class MonteCarloLocalizer(Node):
         self._particle_pub.publish(msg)
 
     def _publish_map(self):
-        map = [-1] * self._map.width * self._map.height
-        idx = 0
-        for cell in self._map.data:
-            map[idx] = int(cell * 100.0)
-            idx += 1
         stamp = self.get_clock().now().to_msg()
         msg = OccupancyGrid()
         msg.header.stamp = stamp
         msg.header.frame_id = 'map'
         msg.info.resolution = self._map.resolution
         msg.info.width = self._map.width
-        msg.info.height = self._map.width
-        msg.info.origin.position.x = self._map.origin[0]
-        msg.info.origin.position.y = self._map.origin[1]
-        msg.data = map
+        msg.info.height = self._map.height
+        msg.info.origin.position.x = float(self._map.origin[0])
+        msg.info.origin.position.y = float(self._map.origin[1])
+        msg.info.origin.orientation.w = 1.0
+        msg.data = self._map.to_occupancy_grid_data()
         self._map_publisher.publish(msg)
 
     def _publish_mcl_path(self, published_pose: Pose):
@@ -271,7 +267,8 @@ class MonteCarloLocalizer(Node):
         self._mcl_path.header.frame_id = 'map'
         self._mcl_path.header.stamp = stamp
         pose = PoseStamped()
-        pose.header = self._mcl_path.header
+        pose.header.frame_id = self._mcl_path.header.frame_id
+        pose.header.stamp = stamp
         pose.pose = published_pose
         self._mcl_path.poses.append(pose)
         self._mcl_path_pub.publish(self._mcl_path)
@@ -281,25 +278,22 @@ class MonteCarloLocalizer(Node):
         self._odom_path.header.frame_id = 'odom'
         self._odom_path.header.stamp = stamp
         pose = PoseStamped()
-        pose.header = self._odom_path.header
+        pose.header.frame_id = self._odom_path.header.frame_id
+        pose.header.stamp = stamp
         pose.pose = odom_pose
         self._odom_path.poses.append(pose)
         self._odom_path_pub.publish(self._odom_path)
 
     def _update_adaptive(self):
-        if self._last_odom == self._last_used_odom:
-            return
-
-        self._updating = True
         new_particles = []
-        bins_with_support = []
-        number_of_new_particles = 0
-        number_of_bins_with_support = 0
+        bins_with_support = set()
         number_of_required_particles = self._mcl_cfg['min_number_of_particles']
 
-        while number_of_new_particles < number_of_required_particles:
+        candidates = self._sample_poses(self._particles, self._mcl_cfg['max_number_of_particles'])
 
-            current_pose = self._generate_sample_index(self._particles)
+        while len(new_particles) < number_of_required_particles:
+
+            current_pose = candidates[len(new_particles)]
             predicted_pose = motion_model.sample_odom_motion_model(current_pose,
                                                                    self._last_odom,
                                                                    self._last_used_odom,
@@ -308,36 +302,28 @@ class MonteCarloLocalizer(Node):
 
             new_particle = Particle(predicted_pose, importance_weight)
             new_particles.append(new_particle)
-            number_of_new_particles += 1
 
-            x = int(new_particle.pose.position.x / self._map.resolution)
-            y = int(new_particle.pose.position.y / self._map.resolution)
-            yaw = int(degrees(util.yaw_from_quaternion(new_particle.pose.orientation)))
+            x = floor(predicted_pose.position.x / self._map.resolution)
+            y = floor(predicted_pose.position.y / self._map.resolution)
+            yaw = floor(degrees(util.yaw_from_quaternion(predicted_pose.orientation)))
+            bins_with_support.add((x, y, yaw))
 
-            indices = [x, y, yaw]
-            if indices not in bins_with_support:
-                bins_with_support.append(indices)
-                number_of_bins_with_support += 1
+            if len(bins_with_support) > 1:
+                number_of_required_particles = self._compute_required_number_of_particles_kld(
+                    len(bins_with_support),
+                    self._mcl_cfg['epsilon'],
+                    self._mcl_cfg['upper_quantile'])
+            number_of_required_particles = max(number_of_required_particles,
+                                               self._mcl_cfg['min_number_of_particles'])
+            number_of_required_particles = min(number_of_required_particles,
+                                               self._mcl_cfg['max_number_of_particles'])
 
-            if number_of_bins_with_support > 1:
-                number_of_required_particles = self._compute_required_number_of_particles_kld(number_of_bins_with_support,
-                                                                                              self._mcl_cfg['epsilon'],
-                                                                                              self._mcl_cfg['upper_quantile'])
-            number_of_required_particles = max(number_of_required_particles, self._mcl_cfg['min_number_of_particles'])
-            number_of_required_particles = min(number_of_required_particles, self._mcl_cfg['max_number_of_particles'])
-
-        self._particles.clear()
-        self._particles = self._normalize_particles(new_particles, self.get_logger())
+        self._particles = self._normalize_particles(new_particles)
         self._current_pose = self._pose_estimate(self._particles)
         self._publish_mcl_path(self._current_pose)
         self._publish_odom_path(self._last_odom)
-        self._updating = False
 
     def _update(self):
-        if self._last_odom == self._last_used_odom:
-            return
-
-        self._updating = True
         new_particles = []
 
         for particle in self._particles:
@@ -347,10 +333,9 @@ class MonteCarloLocalizer(Node):
                                                                    self._last_used_odom,
                                                                    self._motion_model_cfg)
             prob = self._sensor_model.update(self._last_scan, predicted_pose)
-            new_particles.append(Particle(predicted_pose, prob))
+            new_particles.append(Particle(predicted_pose, particle.weight * prob))
 
-        self._particles.clear()
-        self._particles = self._normalize_particles(new_particles, self.get_logger())
+        self._particles = self._normalize_particles(new_particles)
         self._current_pose = self._pose_estimate(self._particles)
         self._publish_mcl_path(self._current_pose)
         self._publish_odom_path(self._last_odom)
@@ -358,15 +343,17 @@ class MonteCarloLocalizer(Node):
         if self._should_resample(self._particles, self._mcl_cfg['num_of_particles'] / 5.0):
             self._particles = self._resample(self._particles)
 
-        self._updating = False
-
 
 def main(args=None):
     rclpy.init(args=args)
     monte_carlo_localizer = MonteCarloLocalizer()
-    rclpy.spin(monte_carlo_localizer)
-    monte_carlo_localizer.destroy_node()
-    rclpy.shutdown()
+    try:
+        rclpy.spin(monte_carlo_localizer)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        monte_carlo_localizer.destroy_node()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':
